@@ -1,0 +1,6 @@
+id=chglimit
+name=Charge limit (OPLUS)
+version=1.0
+versionCode=1
+author=homelab
+description=Keeps the battery between START and STOP percent (default 55-60) using /sys/class/oplus_chg/battery/mmi_charging_enable. Config: /data/adb/chglimit.conf

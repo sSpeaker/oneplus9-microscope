@@ -1,0 +1,13 @@
+#!/system/bin/sh
+# Shared UI settings (scope circle calibration etc.). GET -> JSON, POST JSON -> save.
+. ./common.sh
+json
+F=$DATA/ui.json
+if [ "$REQUEST_METHOD" = POST ]; then
+  body=$($BB head -c "${CONTENT_LENGTH:-0}")
+  if [ ${#body} -lt 2000 ] && echo "$body" | grep -qE '^\{[]{}":,.0-9a-zA-Z_ -]*\}$'; then
+    echo "$body" > $F.new && mv $F.new $F && echo '{"ok":true}'
+  else echo '{"ok":false,"error":"invalid"}'; fi
+else
+  [ -f $F ] && cat $F || echo '{}'
+fi

@@ -1,0 +1,6 @@
+id=microscope
+name=Microscope camera appliance
+version=3.0
+versionCode=3
+author=homelab
+description=Microscope appliance: starts the Microscope camera app (Camera2, API on :8080), LAN-only firewall, watchdog, round HUD web UI on :80 (busybox httpd) + media helpers.

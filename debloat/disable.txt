@@ -1,0 +1,3 @@
+# OxygenOS re-installs these at boot -> fully disabled with `pm disable` instead (undo: pm enable <pkg>)
+com.oplus.metis
+com.google.android.setupwizard

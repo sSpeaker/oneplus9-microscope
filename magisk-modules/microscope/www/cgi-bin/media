@@ -1,0 +1,13 @@
+#!/system/bin/sh
+# List stored photos (.jpg) and videos (.mp4), newest first.
+. ./common.sh
+json
+printf '['
+ls -1t $PHOTOS 2>/dev/null | grep -E '^[0-9A-Za-z_-]+\.(jpg|mp4)$' | {
+  first=1
+  while read f; do
+    [ $first = 1 ] || printf ','; first=0
+    printf '{"name":"%s","type":"%s","size":%s,"mtime":%s}' "$f" "${f##*.}" "$(stat -c %s $PHOTOS/$f)" "$(stat -c %Y $PHOTOS/$f)"
+  done
+}
+printf ']\n'

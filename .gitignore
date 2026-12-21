@@ -1,0 +1,12 @@
+# Only source goes into git. Never commit device backups (EFS/IMEI/persist), firmware images or downloads.
+/backup-*/
+/firmware-*/
+/autoboot/
+/patch/
+/dl/
+*.img
+*.img.gz
+*.apk
+/app/build/
+# local working copies of the IP Webcam based UI/supervisor (superseded by the own camera app)
+*.ipwebcam-v1

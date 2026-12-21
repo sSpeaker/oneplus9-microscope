@@ -1,0 +1,6 @@
+id=ipwebcam-autostart
+name=IP Webcam autostart + watchdog
+version=1.2
+versionCode=3
+author=homelab
+description=Starts the IP Webcam server after boot, turns the screen off, restarts it if port 8080 stops listening, and limits the app to the LAN (iptables owner match).

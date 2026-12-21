@@ -1,0 +1,9 @@
+#!/system/bin/sh
+. ./common.sh
+B=/sys/class/power_supply/battery
+json
+free=$(df /data/media 2>/dev/null | $BB awk 'NR==2{print $4*1024}')
+n=$(ls $PHOTOS 2>/dev/null | grep -cE "\.(jpg|mp4)$")
+chg=$(cat /sys/class/oplus_chg/battery/mmi_charging_enable 2>/dev/null)
+printf '{"battery":%s,"status":"%s","temp":%s,"charging_enabled":%s,"uptime":%s,"photos":%s,"free_bytes":%s}\n' \
+  "$(cat $B/capacity)" "$(cat $B/status)" "$(cat $B/temp)" "${chg:-1}" "$(cut -d. -f1 /proc/uptime)" "$n" "${free:-0}"
