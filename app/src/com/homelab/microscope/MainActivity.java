@@ -39,11 +39,11 @@ public final class MainActivity extends Activity {
         ws.setCacheMode(WebSettings.LOAD_NO_CACHE);
         web.setWebViewClient(new WebViewClient() {
             @Override public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
-                if (r.isForMainFrame()) h.postDelayed(() -> v.loadUrl(UI), 3000);   // UI server not up yet
+                if (r.isForMainFrame()) h.postDelayed(() -> v.loadUrl(UI), 500);   // UI server not up yet
             }
         });
         setContentView(web);
-        h.postDelayed(() -> web.loadUrl(UI), 1500);
+        web.loadUrl(UI);
     }
 
     @Override protected void onResume() {

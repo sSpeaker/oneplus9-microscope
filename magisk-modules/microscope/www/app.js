@@ -69,17 +69,46 @@ const stage = $('stage'), scope = $('scope'), live = $('live');
 function resize() {
   const w = $('wrap').clientWidth, h = $('wrap').clientHeight;
   document.documentElement.style.setProperty('--S', `${Math.floor(Math.min(w, h))}px`);
+  // portrait: the info rows sit outside the dial, so centre dial + rows + switch as one group
+  if (h > w) {
+    const top = document.querySelector('.hrow.top').offsetHeight + 18;
+    const bot = 18 + document.querySelector('.hrow.bot').offsetHeight;
+    stage.style.marginTop = `${top - bot}px`;
+  } else stage.style.marginTop = '';
   layoutLive();
 }
+window.addEventListener('load', resize);
 new ResizeObserver(resize).observe($('wrap'));
 
-// Map the microscope circle (calibrated in un-zoomed frame coordinates) onto the round viewport.
+// Sensor crop the camera app uses for zoom f around the circle centre (cx, cy), as [x, y, w, h] of the un-zoomed
+// frame. Same formula as Cam.cropOf: this HAL only crops around the sensor centre (caps.freeCrop false), so the crop
+// is the smallest centred one that still contains the wanted area, and layoutLive magnifies the rest.
+function cropOf(f, cx, cy) {
+  const z = Math.max(1, Math.min(10, f)), w = 1 / z, cl = (v) => Math.max(0, Math.min(1 - w, v));
+  if (S.caps && S.caps.freeCrop === false) {
+    const half = Math.min(0.5, Math.max(Math.abs(cx - 0.5), Math.abs(cy - 0.5)) + w / 2);
+    return [0.5 - half, 0.5 - half, 2 * half, 2 * half];
+  }
+  return [cl(cx - w / 2), cl(cy - w / 2), w, w];
+}
+// Map the microscope circle (calibrated in un-zoomed frame coordinates) onto the round viewport: the circle centre
+// stays in the middle of the dial and zoom f always magnifies f times around it (sensor crop + display scale).
 function layoutLive() {
   const D = scope.clientWidth, W = live.naturalWidth, H = live.naturalHeight;
   if (!D || !W || !H) return;
-  const f = parseFloat(S.cur.zoom) || 1;          // Camera2 zoom crops around the frame center
-  const cx = 0.5 + (S.cal.x - 0.5) * f, cy = 0.5 + (S.cal.y - 0.5) * f, r = S.cal.r * f;   // r in frame-height units
-  const Hd = D / (2 * r), Wd = Hd * (W / H);
+  const f = parseFloat(S.cur.zoom) || 1, r = S.cal.r;                                   // r in frame-height units
+  // the crop the shown frame really has (X-Crop from the app); a new zoom reaches the picture only after a few
+  // frames, seconds with long exposures, so the display scale makes up the difference meanwhile
+  const [x0, y0, cw, ch] = LV.crop || cropOf(f, S.cal.x, S.cal.y);
+  const cx = (S.cal.x - x0) / cw, cy = (S.cal.y - y0) / ch;                            // circle centre in the shown frame
+  // zooming out: until wider frames arrive, a cropped frame would show as a small rectangle inside the dial, so keep
+  // at least the magnification at which it still fills the whole circle (the visible area has radius r / f)
+  let fe = f;
+  if (cw < 0.999 || ch < 0.999) {
+    const dx = Math.min(S.cal.x - x0, x0 + cw - S.cal.x), dy = Math.min(S.cal.y - y0, y0 + ch - S.cal.y);
+    if (dx > 0 && dy > 0) fe = Math.max(f, (r * H / W) / dx, r / dy);
+  }
+  const Hd = D / (2 * r) * fe * ch, Wd = Hd * (W / H);
   const sx = S.view.flip.includes('h') ? -1 : 1, sy = S.view.flip.includes('v') ? -1 : 1;
   Object.assign(live.style, {
     width: `${Wd}px`, height: `${Hd}px`, left: `${D / 2 - cx * Wd}px`, top: `${D / 2 - cy * Hd}px`,
@@ -204,7 +233,18 @@ const FOCUS_STEP = 0.025;   // diopters per arc step
 // ---------------------------------------------------------------- focus
 arcs.focus.onInput = (i) => { const f = arcs.focus.list[i]; arcs.focus.text(fmtFocus(f)); camSet({ af: 'manual', focus: f }); syncTags(); };
 arcs.focus.onCommit = (i) => camSet({ af: 'manual', focus: arcs.focus.list[i] });
-async function autofocus() { S.cur.af = 'auto'; S.setAt.af = Date.now(); syncTags(); await fetch(`${API}/af`, { cache: 'no-store' }); toast('AUTOFOCUS'); }
+// One AF scan; the app switches back to manual focus at the found distance. The AF pill blinks until that happens.
+async function autofocus() {
+  const b = $('af-btn'); if (b.classList.contains('busy')) return; b.classList.add('busy');
+  S.cur.af = 'auto'; S.setAt.af = Date.now(); syncTags();
+  try { await fetch(`${API}/af`, { cache: 'no-store' }); } catch (e) { toast('AF FAILED'); }
+  const t0 = Date.now();
+  while (Date.now() - t0 < 5000) {
+    await new Promise((r) => setTimeout(r, 250));
+    try { const d = await getJSON(`${API}/status`); if (d.settings.af !== 'auto') { S.setAt = {}; loadCam(); toast(`FOCUS ${fmtFocus(d.settings.focus)}`); break; } } catch (e) { break; }
+  }
+  b.classList.remove('busy');
+}
 function focusInfinity() { arcs.focus.set(0); arcs.focus.text('INF'); camSet({ af: 'manual', focus: 0 }); syncTags(); }
 
 // ---------------------------------------------------------------- exposure / iso
@@ -239,7 +279,12 @@ arcs.exposure.onCommit = (i) => expIsoInput('exposure', i);
 arcs.iso.onCommit = (i) => expIsoInput('iso', i);
 
 // ---------------------------------------------------------------- zoom (true sensor crop, Camera2 zoom ratio)
-const sendZoom = (i) => { camSet({ zoom: arcs.zoom.list[i] }); layoutLive(); };
+const sendZoom = (i) => { camSet({ zoom: arcs.zoom.list[i], cx: S.cal.x, cy: S.cal.y }); layoutLive(); };
+// the camera app zooms around the calibrated circle centre
+function pushCentre() {
+  if (!S.calLoaded || !S.cur) return;
+  if (Math.abs((S.cur.cx ?? -1) - S.cal.x) > 1e-3 || Math.abs((S.cur.cy ?? -1) - S.cal.y) > 1e-3) camSet({ cx: S.cal.x, cy: S.cal.y });
+}
 arcs.zoom.onInput = (i) => { arcs.zoom.text(fmtZoom(arcs.zoom.list[i])); sendZoom(i); };
 arcs.zoom.onCommit = (i) => sendZoom(i);
 
@@ -273,7 +318,7 @@ async function loadCam() {
     if (first || arcs.zoom.list.length === 0) buildLists();
     const now = Date.now(), cur = d.settings;
     for (const [k, t] of Object.entries(S.setAt)) if (now - t < 1500 && S.cur[k] !== undefined) cur[k] = S.cur[k];
-    S.cur = cur;
+    S.cur = cur; pushCentre();
     if (d.recording !== S.recording) setRecording(d.recording, d.recSince / 1000);
     // focus: manual -> setting, AF -> live lens position
     const fv = S.cur.af === 'manual' ? S.cur.focus : S.live.focus;
@@ -294,7 +339,6 @@ async function loadCam() {
     if (document.activeElement !== $('quality')) { $('quality').value = S.cur.quality; $('quality-o').textContent = S.cur.quality; }
     if (document.activeElement !== $('ev')) { $('ev').value = S.cur.ev; $('ev-o').textContent = fmtEv(S.cur.ev); }
     $('awbLock').checked = !!S.cur.awbLock;
-    $('t-light').classList.toggle('on', !!S.cur.torch);
     $('wb-txt').textContent = `WB ${String(S.cur.awb).toUpperCase()}${S.cur.awbLock ? ' · LOCK' : ''}`;
     if (d.error) toast(`CAMERA: ${d.error}`, 4000);
   } catch (e) { /* app restarting */ }
@@ -308,16 +352,53 @@ $('quality').addEventListener('change', (e) => camSet({ quality: e.target.value 
 $('ev').addEventListener('input', (e) => { $('ev-o').textContent = fmtEv(e.target.value); camSet({ ev: e.target.value }); });
 for (const k of ['rot', 'flip']) $(k).addEventListener('change', (e) => { S.view[k] = k === 'rot' ? parseInt(e.target.value, 10) : e.target.value; layoutLive(); saveUi(); });
 
+function renderBat() {
+  const d = S.bat; if (!d) return;
+  const off = S.pwr && S.pwr.state !== 'idle';
+  $('bat-txt').textContent = `BAT ${d.battery}%${off ? ' ⚡✕' : d.charging_enabled ? ' ↑' : ' HOLD'}`;
+  $('bat-txt').title = off ? 'No external power' : '';
+}
 async function loadPhone() {
   try {
-    const d = await getJSON('/cgi-bin/status');
-    $('bat-txt').textContent = `BAT ${d.battery}%${d.charging_enabled ? ' ↑' : ' HOLD'}`;
+    const d = S.bat = await getJSON('/cgi-bin/status');
+    renderBat();
     $('tmp-txt').textContent = `${(d.temp / 10).toFixed(1)} °C`;
-    $('cnt-txt').textContent = `${d.photos} FILES`;
+    $('cnt-txt').dataset.files = `${d.photos} FILES`; $('cnt-txt').textContent = `${d.photos} FILES${$('cnt-txt').dataset.cloud || ''}`;
     $('free-txt').textContent = `${fmtBytes(d.free_bytes)} FREE`;
-    $('gal-badge').textContent = d.photos || '';
   } catch (e) { /* ignore */ }
 }
+
+// ---------------------------------------------------------------- power lost -> shutdown countdown
+// service.sh starts a 60 s countdown when the charger goes away; here it is shown full-screen and can be cancelled.
+S.pwr = null;
+const PWR_C = 2 * Math.PI * 88;
+$('pwr-arc').style.strokeDasharray = `${PWR_C}`;
+let pwrEnd = 0, pwrGrace = 60, pwrTimer = 0;
+function pwrTick() {
+  const left = Math.max(0, (pwrEnd - performance.now()) / 1000);
+  $('pwr-left').textContent = String(Math.ceil(left));
+  $('pwr-arc').style.strokeDashoffset = `${PWR_C * (1 - left / pwrGrace)}`;
+}
+async function loadPower() {
+  let d; try { d = await getJSON('/cgi-bin/power'); } catch (e) { return; }
+  const was = S.pwr ? S.pwr.state : 'idle'; S.pwr = d; renderBat();
+  const show = d.state === 'countdown' || d.state === 'shutdown';
+  $('pwr').classList.toggle('hidden', !show); $('pwr').classList.toggle('down', d.state === 'shutdown' || (d.state === 'countdown' && d.left === 0));
+  if (d.state === 'countdown') {
+    pwrGrace = d.grace || 60;
+    const end = performance.now() + d.left * 1000;
+    if (!pwrTimer || Math.abs(end - pwrEnd) > 1200) pwrEnd = end;      // keep the local clock unless it drifts
+    if (!pwrTimer) { pwrTick(); pwrTimer = setInterval(pwrTick, 100); }
+    $('pwr-s').textContent = d.left === 0 ? 'SHUTTING DOWN…' : 'THE PHONE WILL SHUT DOWN';
+  } else {
+    clearInterval(pwrTimer); pwrTimer = 0;
+    if (d.state === 'shutdown') { $('pwr-left').textContent = '0'; $('pwr-s').textContent = 'SHUTTING DOWN…'; }
+    if (was === 'countdown' && d.state === 'idle') toast('POWER IS BACK');
+    if (was === 'countdown' && d.state === 'cancelled') toast('SHUTDOWN CANCELLED · ON BATTERY', 3000);
+  }
+}
+$('pwr-cancel').onclick = async () => { await fetch('/cgi-bin/power?action=cancel', { method: 'POST' }); loadPower(); };
+$('pwr-now').onclick = async () => { await fetch('/cgi-bin/power?action=now', { method: 'POST' }); loadPower(); };
 
 // ---------------------------------------------------------------- live view
 // Live view, straight from the camera app on :8080 (CORS open):
@@ -329,8 +410,10 @@ const LV = { mode: 'stream', gen: 0, ctl: null, retryAt: 0, pending: null, rende
 const fps = { n: 0, t: performance.now(), v: 0 };
 let liveUrl = null, liveW = 0, liveH = 0, liveFails = 0, seqNext = 0, seqShown = -1;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-function showFrame(url) {
+const parseCrop = (s) => { const c = (s || '').split(',').map(Number); return c.length === 4 && c.every((v) => v >= 0 && v <= 1) && c[2] > 0 ? c : null; };
+function showFrame(url, crop) {
   live.src = url;                                   // already decoded, swaps instantly
+  if (crop && (!LV.crop || crop.some((v, i) => Math.abs(v - LV.crop[i]) > 1e-4))) { LV.crop = crop; layoutLive(); }
   const old = liveUrl; liveUrl = url; if (old) setTimeout(() => URL.revokeObjectURL(old), 1000);
   if (live.naturalWidth !== liveW || live.naturalHeight !== liveH) { liveW = live.naturalWidth; liveH = live.naturalHeight; layoutLive(); }
   fps.n++; const now = performance.now();
@@ -344,9 +427,9 @@ function noSignal() { $('live-dot').className = 'dot bad'; $('live-txt').textCon
 async function render() {           // decode + show the newest pending frame; older ones are simply replaced
   if (LV.rendering) return; LV.rendering = true;
   while (LV.pending) {
-    const blob = LV.pending; LV.pending = null;
+    const { blob, crop } = LV.pending; LV.pending = null;
     const url = URL.createObjectURL(blob);
-    try { const im = new Image(); im.src = url; await im.decode(); showFrame(url); } catch (e) { URL.revokeObjectURL(url); }
+    try { const im = new Image(); im.src = url; await im.decode(); showFrame(url, crop); } catch (e) { URL.revokeObjectURL(url); }
   }
   LV.rendering = false;
 }
@@ -375,7 +458,9 @@ async function streamLoop(gen) {
           }
           let j = scan; for (; j < len - 1; j++) if (buf[j] === 0xff && buf[j + 1] === 0xd9) break;
           if (j >= len - 1) { scan = Math.max(start + 2, len - 1); break; }
-          LV.pending = new Blob([buf.slice(start, j + 2)], { type: 'image/jpeg' }); render();
+          // part headers (between the previous frame and this one) carry X-Crop
+          const hdr = new TextDecoder().decode(buf.subarray(Math.max(0, start - 400), start)), m = /X-Crop:\s*([\d.,]+)/i.exec(hdr);
+          LV.pending = { blob: new Blob([buf.slice(start, j + 2)], { type: 'image/jpeg' }), crop: m ? parseCrop(m[1]) : null }; render();
           buf.copyWithin(0, j + 2, len); len -= j + 2; start = -1; scan = 0;
         }
         liveFails = 0;
@@ -402,9 +487,10 @@ async function pullWorker(gen, delay) {
       const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 5000);
       const r = await fetch(`${CAM}/frame.jpg?t=${Date.now()}-${seq}`, { cache: 'no-store', signal: ctl.signal });
       if (!r.ok) throw new Error(r.status);
+      const crop = parseCrop(r.headers.get('X-Crop'));
       const url = URL.createObjectURL(await r.blob()); clearTimeout(to);
       const im = new Image(); im.src = url; await im.decode();
-      if (seq > seqShown) { seqShown = seq; showFrame(url); } else URL.revokeObjectURL(url);
+      if (seq > seqShown) { seqShown = seq; showFrame(url, crop); } else URL.revokeObjectURL(url);
       liveFails = 0;
     } catch (e) { if (++liveFails > 3) noSignal(); await sleep(liveFails > 3 ? 1500 : 200); }
   }
@@ -416,13 +502,26 @@ function restartLive() { liveW = 0; liveH = 0; if (LV.mode === 'stream') startSt
 
 // wheel over the viewport = fine focus; pinch = zoom
 scope.addEventListener('wheel', (e) => { e.preventDefault(); arcs.focus.step(e.deltaY < 0 ? 1 : -1); }, { passive: false });
-const pts = new Map(); let pinch0 = 0, zoom0 = 0;
-scope.addEventListener('pointerdown', (e) => { pts.set(e.pointerId, e); if (pts.size === 2) { const [a, b] = [...pts.values()]; pinch0 = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY); zoom0 = arcs.zoom.idx; } });
+const pts = new Map(); let pinch0 = 0, zoom0 = 0, tap = null;
+// tap on the image = capture (photo, or start/stop video): one pointer, < 12 px movement, < 600 ms, no pinch
+scope.addEventListener('pointerdown', (e) => {
+  pts.set(e.pointerId, e);
+  // e.timeStamp = when the input happened, so a busy main thread does not turn a tap into a "long press"
+  if (pts.size === 1 && e.button === 0) tap = { id: e.pointerId, x: e.clientX, y: e.clientY, t: e.timeStamp };
+  else tap = null;
+  if (pts.size === 2) { const [a, b] = [...pts.values()]; pinch0 = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY); zoom0 = arcs.zoom.idx; }
+});
+scope.addEventListener('pointerup', (e) => {
+  if (tap && tap.id === e.pointerId && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) < 12 && e.timeStamp - tap.t < 800) capture();
+  tap = null;
+});
 scope.addEventListener('pointermove', (e) => {
   if (!pts.has(e.pointerId)) return; pts.set(e.pointerId, e);
+  if (tap && tap.id === e.pointerId && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) >= 12) tap = null;
   if (pts.size === 2 && pinch0) {
     const [a, b] = [...pts.values()], d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
-    const i = Math.round(zoom0 + (d / pinch0 - 1) * 40); if (i !== arcs.zoom.idx) { arcs.zoom.set(i); arcs.zoom.onInput(arcs.zoom.idx); }
+    // proportional pinch: fingers twice as far apart = twice the zoom
+    const i = arcs.zoom.nearest((arcs.zoom.list[zoom0] || 1) * d / pinch0); if (i !== arcs.zoom.idx) { arcs.zoom.set(i); arcs.zoom.onInput(arcs.zoom.idx); }
   }
 });
 const pend = (e) => { pts.delete(e.pointerId); if (pts.size < 2 && pinch0) { pinch0 = 0; arcs.zoom.onCommit(arcs.zoom.idx); } };
@@ -447,13 +546,14 @@ $('t-ret').onclick = () => { S.reticle = (S.reticle + 1) % RETICLES.length; loca
 function setMode(m) {
   if (S.recording) return;
   S.mode = m; localStorage.setItem('mode', m);
-  $('mode').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.v === m));
-  $('shutter').classList.toggle('video', m === 'video'); $('mode-txt').textContent = m.toUpperCase();
+  const sw = $('modesw'); sw.classList.toggle('video', m === 'video'); sw.setAttribute('aria-pressed', String(m === 'video'));
+  $('mode-lbl').textContent = m.toUpperCase();
+  $('mode-txt').textContent = `${m.toUpperCase()} · TAP`;
 }
-$('mode').querySelectorAll('button').forEach((b) => b.onclick = () => setMode(b.dataset.v));
+$('modesw').onclick = () => setMode(S.mode === 'photo' ? 'video' : 'photo');
 function setRecording(on, since) {
   S.recording = on; S.since = since || 0;
-  $('shutter').classList.toggle('recording', on); $('rec-badge').classList.toggle('hidden', !on);
+  $('rec-badge').classList.toggle('hidden', !on); $('modesw').disabled = on;
   $('spin').classList.toggle('fast', on);
   if (on) setMode('video');
 }
@@ -463,7 +563,7 @@ setInterval(() => {
 }, 500);
 
 async function capture() {
-  const b = $('shutter'); if (b.disabled) return; b.disabled = true;
+  if (S.busy) return; S.busy = true;
   try {
     if (S.mode === 'photo') {
       $('spin').classList.add('fast'); toast('CAPTURING…', 15000);
@@ -479,46 +579,213 @@ async function capture() {
       toast(d.ok ? `SAVED ${d.name}` : 'STOP FAILED'); setTimeout(loadPhone, 1500);
     }
   } catch (e) { toast('FAILED'); $('spin').classList.remove('fast'); }
-  b.disabled = false; loadPhone();
+  S.busy = false; loadPhone();
 }
-$('shutter').onclick = capture;
 
 // ---------------------------------------------------------------- tools
-$('t-af').onclick = autofocus;
-$('t-inf').onclick = focusInfinity;
-$('t-light').onclick = () => { const on = !S.cur.torch; $('t-light').classList.toggle('on', on); camSet({ torch: on ? 1 : 0 }); };
-$('t-full').onclick = () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(() => {}));
+$('af-btn').onclick = autofocus;
+// no buttons any more for these, keyboard only: L light, F fullscreen
+const toggleLight = () => { camSet({ torch: S.cur.torch ? 0 : 1 }); toast(S.cur.torch ? 'LIGHT ON' : 'LIGHT OFF'); };
+const toggleFull = () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(() => {}));
 $('t-set').onclick = () => $('settings').classList.toggle('hidden');
-$('t-gal').onclick = () => { const g = $('gallery'); g.classList.toggle('hidden'); if (!g.classList.contains('hidden')) loadGallery(); };
+$('t-gal').onclick = async () => {
+  const g = $('gallery'); g.classList.toggle('hidden');
+  if (!g.classList.contains('hidden')) { S.galOpened = true; if (!localStorage.getItem('galSeen')) localStorage.setItem('galSeen', String(Math.floor(Date.now() / 1000))); await loadGp(); loadGallery(); }
+};
 document.querySelectorAll('[data-close]').forEach((b) => b.onclick = () => $(b.dataset.close).classList.add('hidden'));
 
 // ---------------------------------------------------------------- gallery
+// PHONE = files in /sdcard/Microscope (with cloud state badges), CLOUD = what the app put into the Google Photos album
+S.galSrc = 'phone';
+const BADGE = { cloud: ['☁', 'cloud', 'In Google Photos'], queued: ['⋯', 'queued', 'Waiting for upload'], missing: ['☁✕', 'missing', 'Uploaded but not in the album any more'] };
+S.galFilter = localStorage.getItem('galFilter') || 'all';
+// time of a file: from its name (YYYYMMDD-HHMMSS), else file mtime / Google creation time
+function itemTime(it) {
+  const m = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/.exec(it.name || '');
+  if (m) return new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]).getTime() / 1000;
+  return it.mtime || (it.creationTime ? Date.parse(it.creationTime) / 1000 : 0);
+}
+function dayLabel(ts) {
+  const d = new Date(ts * 1000), now = new Date(), day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diff = Math.round((day(now) - day(d)) / 86400000);
+  if (diff === 0) return 'TODAY'; if (diff === 1) return 'YESTERDAY';
+  return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }).toUpperCase();
+}
+// files newer than the last time the gallery was closed get a glowing ring
+const galSeen = () => parseInt(localStorage.getItem('galSeen') || '0', 10);
+function renderGallery(all, tile, empty) {
+  S.galLast = [all, tile, empty];                 // the filter re-renders from this, without asking the phone again
+  const f = S.galFilter;
+  const list = all.filter((it) => f === 'all' || it.type === f);
+  list.forEach((it) => { it.ts = itemTime(it); }); list.sort((a, b) => b.ts - a.ts);
+  S.gal = list;
+  const seen = galSeen(), groups = [];
+  list.forEach((it, i) => { const l = dayLabel(it.ts); if (!groups.length || groups[groups.length - 1].l !== l) groups.push({ l, items: [] }); groups[groups.length - 1].items.push([it, i]); });
+  $('gal-grid').innerHTML = groups.map((g) => {
+    const fresh = g.items.filter(([it]) => seen && it.ts > seen).length;
+    return `<h4 class="gday">${g.l}<small>${g.items.length}${fresh ? ` · <b>${fresh} NEW</b>` : ''}</small></h4><div class="ggrid">${g.items.map(([it, i]) => tile(it, i, seen && it.ts > seen)).join('')}</div>`;
+  }).join('') || `<p class="hint">${empty}</p>`;
+  $('gal-grid').querySelectorAll('.tile').forEach((t) => t.onclick = () => openMedia(+t.dataset.i));
+  $('gal-filter').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.v === f));
+}
 async function loadGallery() {
+  const gpOk = gpState && gpState.connected && gpState.canRead;
+  $('gal-src').classList.toggle('hidden', !gpOk);
+  if (!gpOk) S.galSrc = 'phone';
+  $('gal-src').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.v === S.galSrc));
+  if (S.galSrc === 'cloud') return loadCloud();
   const list = await getJSON('/cgi-bin/media');
+  let states = {};
+  if (gpState && gpState.connected) try { states = (await getJSON(`${GP}/local`)).files || {}; } catch (e) { /* offline */ }
   const total = list.reduce((a, p) => a + p.size, 0);
   $('gal-info').textContent = `${list.length} FILES · ${fmtBytes(total)} · /sdcard/Microscope`;
-  $('gal-grid').innerHTML = list.map((p) => p.type === 'mp4'
-    ? `<div class="tile" data-n="${p.name}" data-t="mp4"><video preload="metadata" muted src="/photos/${p.name}#t=0.5"></video><i>VIDEO</i><span>${p.name}</span></div>`
-    : `<div class="tile" data-n="${p.name}" data-t="jpg"><img loading="lazy" src="/photos/${p.name}" alt=""><span>${p.name}</span></div>`).join('')
-    || '<p class="hint">NO FILES YET</p>';
-  $('gal-grid').querySelectorAll('.tile').forEach((t) => t.onclick = () => openMedia(t.dataset.n, t.dataset.t));
+  // small cached thumbnails made by the camera app (full files are only loaded in the viewer)
+  renderGallery(list, (p, i, fresh) => {
+    const b = BADGE[states[p.name]];
+    return `<div class="tile${fresh ? ' new' : ''}" data-i="${i}"><img loading="lazy" decoding="async" src="${API}/thumb?name=${encodeURIComponent(p.name)}" alt="">${p.type === 'mp4' ? '<i>VIDEO</i>' : ''}${b ? `<em class="${b[1]}" title="${b[2]}">${b[0]}</em>` : ''}<span>${p.name}</span></div>`;
+  }, 'NO FILES YET');
 }
-function openMedia(n, t) {
-  $('lb-media').innerHTML = t === 'mp4' ? `<video controls autoplay src="/photos/${n}"></video>` : `<img src="/photos/${n}" alt="">`;
-  $('lb-name').textContent = n; $('lb-dl').href = `/photos/${n}`; $('lb-dl').download = n; $('lb-del').dataset.n = n;
+async function loadCloud(refresh) {
+  $('gal-info').textContent = 'LOADING ALBUM…';
+  const d = await getJSON(`${GP}/items${refresh ? '?refresh=1' : ''}`);
+  if (!d.ok) { $('gal-info').textContent = `ERROR: ${d.error}`; return; }
+  const list = d.items.map((it) => ({ name: it.filename, type: it.mimeType.startsWith('video') ? 'mp4' : 'jpg', cloud: true, id: it.id, baseUrl: it.baseUrl, productUrl: it.productUrl, creationTime: it.creationTime }));
+  $('gal-info').textContent = `${list.length} IN GOOGLE PHOTOS · album "${gpState ? gpState.album : 'Microscope'}"`;
+  renderGallery(list, (p, i, fresh) => `<div class="tile${fresh ? ' new' : ''}" data-i="${i}"><img loading="lazy" decoding="async" src="${p.baseUrl}=w480-h480" referrerpolicy="no-referrer" alt="">${p.type === 'mp4' ? '<i>VIDEO</i>' : ''}<span>${p.name}</span></div>`, 'NOTHING IN THE ALBUM YET');
+}
+$('gal-filter').querySelectorAll('button').forEach((b) => b.onclick = () => { S.galFilter = b.dataset.v; localStorage.setItem('galFilter', S.galFilter); if (S.galLast) renderGallery(...S.galLast); else loadGallery(); });
+$('gal-src').querySelectorAll('button').forEach((b) => b.onclick = () => { S.galSrc = b.dataset.v; loadGallery(); });
+function openMedia(i) {
+  const list = S.gal || []; if (!list.length) return closeLb();
+  i = Math.max(0, Math.min(list.length - 1, i)); S.lbIdx = i;
+  const it = list[i], n = it.name, t = it.type;
+  const src = it.cloud ? (t === 'mp4' ? `${it.baseUrl}=dv` : `${it.baseUrl}=w2048-h2048`) : `/photos/${n}`;
+  $('lb-media').innerHTML = t === 'mp4' ? `<video controls autoplay src="${src}"></video>` : `<img src="${src}" alt="" draggable="false" referrerpolicy="no-referrer">`;
+  lzReset(); $('lb-zoom').classList.toggle('hidden', t === 'mp4');
+  $('lb-name').textContent = `${i + 1} / ${list.length} · ${n}${it.cloud ? ' · ☁' : ''}`;
+  $('lb-dl').href = it.cloud ? `${it.baseUrl}=d` : `/photos/${n}`; $('lb-dl').download = n;
+  $('lb-del').dataset.n = n; $('lb-del').classList.toggle('hidden', !!it.cloud);         // the API cannot delete from Google Photos
+  $('lb-save').classList.toggle('hidden', !it.cloud); $('lb-save').dataset.id = it.id || '';
+  $('lb-open').classList.toggle('hidden', !it.cloud); if (it.productUrl) $('lb-open').href = it.productUrl;
+  $('lb-prev').disabled = i === 0; $('lb-next').disabled = i === list.length - 1;
   $('lightbox').classList.remove('hidden');
 }
-const closeLb = () => { $('lightbox').classList.add('hidden'); $('lb-media').innerHTML = ''; };
+$('lb-save').onclick = async () => {
+  const d = await getJSON(`${GP}/restore?id=${encodeURIComponent($('lb-save').dataset.id)}`, { method: 'POST' });
+  toast(d.ok ? `SAVED TO PHONE: ${d.name}` : `FAILED: ${d.error}`, 3000); if (d.ok) loadPhone();
+};
+new MutationObserver(() => { if ($('gallery').classList.contains('hidden') && S.galOpened) { localStorage.setItem('galSeen', String(Math.floor(Date.now() / 1000))); S.galOpened = false; } })
+  .observe($('gallery'), { attributes: true, attributeFilter: ['class'] });
+const closeLb = () => { $('lightbox').classList.add('hidden'); $('lb-media').innerHTML = ''; LZ.pts.clear(); };
 $('lb-close').onclick = closeLb;
+function lbStep(d) { if (!$('lightbox').classList.contains('hidden')) openMedia(S.lbIdx + d); }
+$('lb-prev').onclick = () => lbStep(-1);
+$('lb-next').onclick = () => lbStep(1);
+// ---------------------------------------------------------------- viewer zoom
+// photos: slider / wheel / double tap glide smoothly, pinch follows the fingers, drag to pan;
+// swipe left / right = previous / next (only at 1x)
+const LZ_MAX = 8, lbBox = $('lb-media');
+const LZ = { s: 1, x: 0, y: 0, pts: new Map(), pinch: null, pan: null, down: null, lastTap: null, goal: null, raf: 0 };
+const LZ_LOG = Math.log(LZ_MAX);
+const lbImg = () => lbBox.querySelector('img');
+// offset of a client point from the centre of the viewer
+const lzRel = (px, py) => { const b = lbBox.getBoundingClientRect(); return [px - (b.left + b.width / 2), py - (b.top + b.height / 2)]; };
+function lzApply() {
+  const img = lbImg(); if (!img) return;
+  const mx = Math.max(0, (img.offsetWidth * LZ.s - lbBox.clientWidth) / 2), my = Math.max(0, (img.offsetHeight * LZ.s - lbBox.clientHeight) / 2);
+  LZ.x = Math.max(-mx, Math.min(mx, LZ.x)); LZ.y = Math.max(-my, Math.min(my, LZ.y));   // never pan past the photo edge
+  img.style.transform = `translate(${LZ.x}px, ${LZ.y}px) scale(${LZ.s})`;
+  // slider: logarithmic, 1x at the left end, 8x at the right; shows where the zoom is heading
+  const s = LZ.goal ? LZ.goal.s : LZ.s, p = `${(Math.log(s) / LZ_LOG) * 100}%`;
+  $('lb-zfill').style.width = p; $('lb-zknob').style.left = p;
+  $('lb-zlvl').textContent = `${(Math.round(s * 10) / 10).toFixed(1)}×`;
+  lbBox.classList.toggle('zoomed', LZ.s > 1);
+}
+// zoom to s keeping the photo point under (px, py) in place (default: the viewer centre)
+function lzTo(s, px, py) {
+  const [ox, oy] = px === undefined ? [0, 0] : lzRel(px, py);
+  s = Math.max(1, Math.min(LZ_MAX, s)); const k = s / LZ.s;
+  LZ.x = ox - (ox - LZ.x) * k; LZ.y = oy - (oy - LZ.y) * k; LZ.s = s; lzApply();
+}
+// glide to zoom s around (px, py): every frame covers a fifth of the remaining way (in log scale), no jumps
+function lzGlide(s, px, py) {
+  LZ.goal = { s: Math.max(1, Math.min(LZ_MAX, s)), px, py };
+  if (LZ.raf) return;
+  const step = () => {
+    const g = LZ.goal; if (!g) { LZ.raf = 0; return; }
+    const l = Math.log(LZ.s), lg = Math.log(g.s), done = Math.abs(lg - l) < 0.004;
+    lzTo(done ? g.s : Math.exp(l + (lg - l) * 0.2), g.px, g.py);
+    if (done) { LZ.goal = null; LZ.raf = 0; lzApply(); } else LZ.raf = requestAnimationFrame(step);
+  };
+  LZ.raf = requestAnimationFrame(step);
+}
+const lzStop = () => { LZ.goal = null; if (LZ.raf) cancelAnimationFrame(LZ.raf); LZ.raf = 0; };
+const lzTarget = () => (LZ.goal ? LZ.goal.s : LZ.s);
+function lzReset() { lzStop(); LZ.s = 1; LZ.x = 0; LZ.y = 0; LZ.pts.clear(); LZ.pinch = LZ.pan = LZ.down = null; lzApply(); }
+$('lb-zlvl').onclick = () => lzGlide(1);
+// slider: drag or tap anywhere on the track
+let lzDrag = null;
+const lzFromTrack = (e) => { const r = $('lb-ztrack').getBoundingClientRect(); lzGlide(Math.exp(Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * LZ_LOG)); };
+$('lb-ztrack').addEventListener('pointerdown', (e) => { lzDrag = e.pointerId; try { $('lb-ztrack').setPointerCapture(e.pointerId); } catch (err) { /* gone */ } lzFromTrack(e); });
+$('lb-ztrack').addEventListener('pointermove', (e) => { if (lzDrag === e.pointerId) lzFromTrack(e); });
+for (const t of ['pointerup', 'pointercancel']) $('lb-ztrack').addEventListener(t, () => { lzDrag = null; });
+lbBox.addEventListener('wheel', (e) => { if (!lbImg()) return; e.preventDefault(); lzGlide(lzTarget() * Math.exp(-e.deltaY * 0.0015), e.clientX, e.clientY); }, { passive: false });
+lbBox.addEventListener('pointerdown', (e) => {
+  LZ.pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (!lbImg()) { LZ.down = { x: e.clientX, y: e.clientY, t: Date.now() }; return; }          // video: swipe only
+  lzStop();                                                                                    // fingers take over
+  try { lbBox.setPointerCapture(e.pointerId); } catch (err) { /* pointer already gone */ }
+  if (LZ.pts.size === 2) {
+    const [a, b] = [...LZ.pts.values()], m = lzRel((a.x + b.x) / 2, (a.y + b.y) / 2);
+    LZ.pinch = { d: Math.hypot(a.x - b.x, a.y - b.y), s: LZ.s, m, x: LZ.x, y: LZ.y }; LZ.pan = null; LZ.down = null;
+  } else if (LZ.pts.size === 1) {
+    LZ.pan = { x: e.clientX, y: e.clientY, tx: LZ.x, ty: LZ.y }; LZ.down = { x: e.clientX, y: e.clientY, t: Date.now() };
+  }
+});
+lbBox.addEventListener('pointermove', (e) => {
+  if (!LZ.pts.has(e.pointerId) || !lbImg()) return;
+  LZ.pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (LZ.pinch && LZ.pts.size >= 2) {
+    // two fingers: scale with their distance, the photo point between them follows their midpoint
+    const [a, b] = [...LZ.pts.values()], m = lzRel((a.x + b.x) / 2, (a.y + b.y) / 2), p = LZ.pinch;
+    const s = Math.max(1, Math.min(LZ_MAX, p.s * Math.hypot(a.x - b.x, a.y - b.y) / p.d));
+    LZ.x = m[0] - (p.m[0] - p.x) * s / p.s; LZ.y = m[1] - (p.m[1] - p.y) * s / p.s; LZ.s = s; lzApply();
+  } else if (LZ.pan && LZ.s > 1) { LZ.x = LZ.pan.tx + e.clientX - LZ.pan.x; LZ.y = LZ.pan.ty + e.clientY - LZ.pan.y; lzApply(); }
+});
+const lzUp = (e) => {
+  if (!LZ.pts.has(e.pointerId)) return;
+  LZ.pts.delete(e.pointerId);
+  if (LZ.pts.size === 1 && LZ.pinch) {            // one finger left after a pinch: keep panning with it
+    const [p] = [...LZ.pts.values()]; LZ.pinch = null; LZ.pan = { x: p.x, y: p.y, tx: LZ.x, ty: LZ.y }; return;
+  }
+  if (LZ.pts.size) return;
+  const d = LZ.down; LZ.pinch = LZ.pan = LZ.down = null;
+  if (!d || e.type === 'pointercancel') return;
+  const dx = e.clientX - d.x, dy = e.clientY - d.y;
+  if (LZ.s === 1 && Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) { lbStep(dx < 0 ? 1 : -1); return; }
+  // double tap: zoom 3x at that point, or back to 1x
+  if (lbImg() && Math.hypot(dx, dy) < 12 && Date.now() - d.t < 350) {
+    const t = LZ.lastTap;
+    if (t && Date.now() - t.t < 350 && Math.hypot(e.clientX - t.x, e.clientY - t.y) < 40) {
+      LZ.lastTap = null;
+      if (LZ.s > 1) lzGlide(1); else lzGlide(3, e.clientX, e.clientY);
+    } else LZ.lastTap = { x: e.clientX, y: e.clientY, t: Date.now() };
+  }
+};
+lbBox.addEventListener('pointerup', lzUp);
+lbBox.addEventListener('pointercancel', lzUp);
+window.addEventListener('resize', () => { if (!$('lightbox').classList.contains('hidden')) lzApply(); });
 $('lb-del').onclick = async () => {
   const n = $('lb-del').dataset.n; if (!confirm(`Delete ${n}?`)) return;
-  await fetch(`/cgi-bin/delete?name=${encodeURIComponent(n)}`); closeLb(); loadGallery(); loadPhone();
+  await fetch(`/cgi-bin/delete?name=${encodeURIComponent(n)}`); const i = S.lbIdx;
+  await loadGallery(); loadPhone();
+  if ((S.gal || []).length) openMedia(Math.min(i, S.gal.length - 1)); else closeLb();   // show the next one
 };
 
 // ---------------------------------------------------------------- scope calibration (shared, stored on the phone)
 function syncCal() {
   for (const k of ['x', 'y', 'r']) { $(`cal-${k}`).value = S.cal[k]; $(`cal-${k}-o`).textContent = S.cal[k].toFixed(3); }
-  layoutLive();
+  layoutLive(); pushCentre();
 }
 const saveUi = throttle(() => fetch('/cgi-bin/uiconf', { method: 'POST', body: JSON.stringify({ cal: S.cal, view: S.view }) }), 800);
 const saveCal = saveUi;
@@ -527,7 +794,8 @@ $('cal-reset').onclick = () => { S.cal = { x: 0.5, y: 0.5, r: 0.5 }; syncCal(); 
 $('cal-auto').onclick = async () => {
   toast('DETECTING CIRCLE…', 5000);
   try {
-    const bmp = await createImageBitmap(await (await fetch(`${CAM}/frame.jpg?t=${Date.now()}`)).blob());
+    const fr = await fetch(`${CAM}/frame.jpg?t=${Date.now()}`), frCrop = parseCrop(fr.headers.get('X-Crop'));
+    const bmp = await createImageBitmap(await fr.blob());
     const w = 320, h = Math.round(320 * bmp.height / bmp.width), c = document.createElement('canvas'); c.width = w; c.height = h;
     const ctx = c.getContext('2d'); ctx.drawImage(bmp, 0, 0, w, h);
     const px = ctx.getImageData(0, 0, w, h).data, lum = new Uint8Array(w * h), hist = new Array(256).fill(0);
@@ -540,12 +808,60 @@ $('cal-auto').onclick = async () => {
     let n = 0, sx = 0, sy = 0;
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (lum[y * w + x] > th) { n++; sx += x; sy += y; }
     if (n < w * h * 0.02 || n > w * h * 0.97) { toast('NO CIRCLE FOUND'); return; }
-    const f = parseFloat(S.cur.zoom) || 1;
+    // frame.jpg shows a sensor crop (X-Crop): back to un-zoomed frame units
+    const [x0, y0, cw, ch] = frCrop || cropOf(parseFloat(S.cur.zoom) || 1, S.cal.x, S.cal.y);
     const cx = sx / n / w, cy = sy / n / h, r = Math.sqrt(n / Math.PI) / h;
-    S.cal = { x: 0.5 + (cx - 0.5) / f, y: 0.5 + (cy - 0.5) / f, r: r / f * 0.98 };
+    S.cal = { x: x0 + cx * cw, y: y0 + cy * ch, r: r * ch * 0.98 };
     syncCal(); saveCal(); toast('CIRCLE CALIBRATED');
   } catch (e) { toast('DETECTION FAILED'); }
 };
+
+// ---------------------------------------------------------------- Google Photos (uploads done by the camera app)
+const GP = `${API}/gphotos`;
+let gpState = null;
+async function loadGp() {
+  try {
+    const d = gpState = await getJSON(`${GP}/status`);
+    $('gp-setup').classList.toggle('hidden', d.configured);
+    $('gp-connect').classList.toggle('hidden', !d.configured || d.connected);
+    $('gp-on').classList.toggle('hidden', !d.connected);
+    $('gp-enabled').checked = d.enabled;
+    $('gp-album-row').classList.toggle('hidden', !d.configured);
+    if (document.activeElement !== $('gp-album-name')) $('gp-album-name').value = d.album;
+    $('gp-album').href = d.albumUrl || 'https://photos.google.com/albums';
+    const last = d.lastFile ? ` · last: ${d.lastFile}` : '';
+    $('gp-status').textContent = !d.configured ? 'Not set up.' : !d.connected ? 'Client saved - connect your Google account.'
+      : `Album "${d.album}" · ${d.uploaded} uploaded · ${d.queue} waiting${d.busy ? ' · uploading…' : ''}${last}${d.error ? ` · ERROR: ${d.error}` : ''}`;
+    const cloud = !d.connected ? '' : d.error ? ' · ☁ !' : d.queue ? ` · ☁ ${d.queue}` : ' · ☁ ✓';
+    $('cnt-txt').dataset.cloud = cloud;
+    $('cnt-txt').textContent = `${$('cnt-txt').dataset.files || ''}${cloud}`;
+  } catch (e) { /* app restarting */ }
+}
+$('gp-save').onclick = async () => {
+  const id = $('gp-id').value.trim(), sec = $('gp-secret').value.trim();
+  if (!id || !sec) { toast('CLIENT ID AND SECRET NEEDED'); return; }
+  await getJSON(`${GP}/config?${new URLSearchParams({ clientId: id, clientSecret: sec })}`); $('gp-secret').value = ''; loadGp();
+};
+$('gp-auth').onclick = async () => {
+  const d = await getJSON(`${GP}/authurl`);
+  if (!d.ok) { toast(`FAILED: ${d.error}`); return; }
+  if (!window.open(d.url, '_blank')) { $('gp-code').value = d.url; toast('OPEN THIS ADDRESS IN A BROWSER', 4000); }
+};
+$('gp-finish').onclick = async () => {
+  const url = $('gp-code').value.trim(); if (!url) return;
+  const d = await getJSON(`${GP}/finish?${new URLSearchParams({ url })}`);
+  toast(d.ok ? 'GOOGLE PHOTOS CONNECTED' : `FAILED: ${d.error}`, 4000); if (d.ok) $('gp-code').value = ''; loadGp();
+};
+$('gp-album-save').onclick = async () => {
+  const t = $('gp-album-name').value.trim(); if (!t) return;
+  const d = await getJSON(`${GP}/album?${new URLSearchParams({ title: t })}`);
+  toast(d.ok ? `ALBUM: ${t}` : `FAILED: ${d.error}`, 3000); loadGp();
+};
+$('gp-reset').onclick = async () => { await getJSON(`${GP}/config?clientId=&clientSecret=`); loadGp(); };
+$('gp-enabled').onchange = (e) => getJSON(`${GP}/enable?on=${e.target.checked ? 1 : 0}`).then(loadGp);
+$('gp-existing').onclick = async () => { const d = await getJSON(`${GP}/existing`); toast(`${d.queued} FILES QUEUED`); loadGp(); };
+$('gp-disc').onclick = async () => { if (!confirm('Disconnect Google Photos?')) return; await getJSON(`${GP}/disconnect`); loadGp(); };
+setInterval(() => { if (!$('settings').classList.contains('hidden')) loadGp(); }, 3000);
 
 // ---------------------------------------------------------------- defaults
 $('def-save').onclick = async () => {
@@ -570,10 +886,13 @@ $('def-load').onclick = resetDefaults;
 document.addEventListener('keydown', (e) => {
   if (['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
   const k = e.key.toLowerCase();
+  if (!$('lightbox').classList.contains('hidden') && ['-', '=', '+', '0'].includes(k)) {   // zoom in the photo viewer
+    e.preventDefault(); lzGlide(k === '0' ? 1 : lzTarget() * (k === '-' ? 1 / 1.5 : 1.5)); return;
+  }
   const map = {
-    ' ': capture, 0: resetDefaults, '[': () => arcs.focus.step(-1), ']': () => arcs.focus.step(1), ';': () => arcs.exposure.step(-1), "'": () => arcs.exposure.step(1),
-    '-': () => arcs.zoom.step(-3), '=': () => arcs.zoom.step(3), '+': () => arcs.zoom.step(3), a: autofocus, l: () => $('t-light').click(),
-    r: () => $('t-ret').click(), g: () => $('t-gal').click(), s: () => $('t-set').click(), f: () => $('t-full').click(),
+    ' ': capture, v: () => $('modesw').click(), 0: resetDefaults, '[': () => arcs.focus.step(-1), ']': () => arcs.focus.step(1), ';': () => arcs.exposure.step(-1), "'": () => arcs.exposure.step(1),
+    '-': () => arcs.zoom.step(-3), '=': () => arcs.zoom.step(3), '+': () => arcs.zoom.step(3), a: autofocus, l: toggleLight,
+    r: () => $('t-ret').click(), g: () => $('t-gal').click(), s: () => $('t-set').click(), f: toggleFull, arrowleft: () => lbStep(-1), arrowright: () => lbStep(1),
     escape: () => { closeLb(); $('gallery').classList.add('hidden'); $('settings').classList.add('hidden'); },
   };
   if (map[k]) { e.preventDefault(); map[k](); }
@@ -585,8 +904,10 @@ $('api-link').href = `${CAM}/api/status`;
 setMode(S.mode); drawReticle(); resize(); liveLoop();
 getJSON('/cgi-bin/uiconf').then((d) => {
   if (d.cal) S.cal = d.cal; if (d.view) S.view = { ...S.view, ...d.view };
-  $('rot').value = String(S.view.rot); $('flip').value = S.view.flip; syncCal();
-}).catch(syncCal);
+  $('rot').value = String(S.view.rot); $('flip').value = S.view.flip; S.calLoaded = true; syncCal();
+}).catch(() => { S.calLoaded = true; syncCal(); });
 loadCam(); loadPhone();
 setInterval(() => { if (!document.hidden) loadCam(); }, 1000);
 setInterval(loadPhone, 15000);
+loadPower(); setInterval(() => { if (!document.hidden) loadPower(); }, 1000);
+loadGp(); setInterval(loadGp, 15000);

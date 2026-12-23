@@ -72,6 +72,7 @@ public final class Cam {
         String awb = "auto";
         boolean awbLock = false;
         float zoom = 1f;
+        float cx = 0.5f, cy = 0.5f;    // zoom centre in un-zoomed frame units (the microscope circle centre)
         boolean torch = false;
         int quality = 80;              // preview JPEG quality
         String preview = "1280x960";
@@ -82,7 +83,7 @@ public final class Cam {
             JSONObject o = new JSONObject();
             try {
                 o.put("af", af).put("focus", focus).put("ae", ae).put("iso", iso).put("exp", exp).put("ev", ev)
-                 .put("awb", awb).put("awbLock", awbLock).put("zoom", zoom).put("torch", torch)
+                 .put("awb", awb).put("awbLock", awbLock).put("zoom", zoom).put("cx", cx).put("cy", cy).put("torch", torch)
                  .put("quality", quality).put("preview", preview).put("nr", nr).put("edge", edge);
             } catch (Exception ignored) { }
             return o;
@@ -96,7 +97,8 @@ public final class Cam {
                 r.af = o.optString("af", r.af); r.focus = (float) o.optDouble("focus", r.focus);
                 r.ae = o.optString("ae", r.ae); r.iso = o.optInt("iso", r.iso); r.exp = o.optLong("exp", r.exp);
                 r.ev = o.optInt("ev", r.ev); r.awb = o.optString("awb", r.awb); r.awbLock = o.optBoolean("awbLock", r.awbLock);
-                r.zoom = (float) o.optDouble("zoom", r.zoom); r.torch = o.optBoolean("torch", r.torch);
+                r.zoom = (float) o.optDouble("zoom", r.zoom);
+                r.cx = (float) o.optDouble("cx", r.cx); r.cy = (float) o.optDouble("cy", r.cy); r.torch = o.optBoolean("torch", r.torch);
                 r.quality = o.optInt("quality", r.quality); r.preview = o.optString("preview", r.preview);
                 r.nr = o.optString("nr", r.nr); r.edge = o.optString("edge", r.edge);
             } catch (Exception ignored) { }
@@ -127,6 +129,7 @@ public final class Cam {
     // latest preview frame
     private final Object frameLock = new Object();
     private byte[] frame;
+    private String frameCrop = "0,0,1,1";
     private long frameSeq;
     volatile long lastFrameRequest = 0;    // stream/snapshot consumers announce themselves here
     final java.util.concurrent.atomic.AtomicInteger streamClients = new java.util.concurrent.atomic.AtomicInteger();
@@ -149,6 +152,8 @@ public final class Cam {
     Cam(Context c) {
         ctx = c;
         prefs = c.getSharedPreferences("cam", Context.MODE_PRIVATE);
+        String fc = prefs.getString("freeCrop", "");
+        freeCrop = fc.isEmpty() ? null : Boolean.valueOf(fc);
         thread.start();
         h = new Handler(thread.getLooper());
     }
@@ -267,9 +272,9 @@ public final class Cam {
         // white balance
         b.set(CaptureRequest.CONTROL_AWB_MODE, awbMode(c.awb));
         b.set(CaptureRequest.CONTROL_AWB_LOCK, c.awbLock);
-        // zoom (true sensor crop), light, image processing
-        Range<Float> zr = ch.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
-        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, clamp(c.zoom, zr.getLower(), zr.getUpper()));
+        // zoom (true sensor crop around the microscope circle centre), light, image processing
+        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, 1f);
+        b.set(CaptureRequest.SCALER_CROP_REGION, cropRect(c));
         b.set(CaptureRequest.FLASH_MODE, c.torch ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
         b.set(CaptureRequest.NOISE_REDUCTION_MODE, "off".equals(c.nr) ? 0 : "hq".equals(c.nr) ? 2 : 1);
         b.set(CaptureRequest.EDGE_MODE, "off".equals(c.edge) ? 0 : "hq".equals(c.edge) ? 2 : 1);
@@ -277,8 +282,57 @@ public final class Cam {
         return b;
     }
 
+    /*
+     * Zoom = sensor crop of 1/zoom of the frame, centred on (cx, cy) and kept inside the sensor. The HAL advertises
+     * CENTER_ONLY cropping; whether it still honours an off-centre crop is checked on the first such request
+     * (freeCrop). If it does not, the crop stays centred but just big enough to contain the wanted area, and the
+     * UI magnifies the rest. Same formula in app.js (cropOf).
+     */
+    private volatile Boolean freeCrop = null;
+    static float[] cropOf(float zoom, float cx, float cy, Boolean free) {
+        float z = Math.max(1f, Math.min(10f, zoom)), w = 1f / z;
+        if (Boolean.FALSE.equals(free)) {
+            float half = Math.min(0.5f, Math.max(Math.abs(cx - 0.5f), Math.abs(cy - 0.5f)) + w / 2);
+            return new float[] { 0.5f - half, 0.5f - half, 2 * half, 2 * half };
+        }
+        return new float[] { clamp(cx - w / 2, 0f, 1f - w), clamp(cy - w / 2, 0f, 1f - w), w, w };
+    }
+    private Rect cropRect(Settings c) {
+        Rect a = ch.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+        float[] f = cropOf(c.zoom, c.cx, c.cy, freeCrop);
+        int w = Math.round(a.width() * f[2]) & ~1, h = Math.round(a.height() * f[3]) & ~1;
+        int x = Math.max(0, Math.min(a.width() - w, Math.round(a.width() * f[0]))), y = Math.max(0, Math.min(a.height() - h, Math.round(a.height() * f[1])));
+        return new Rect(a.left + x, a.top + y, a.left + x + w, a.top + y + h);
+    }
+    private volatile float[] liveCrop = { 0, 0, 1, 1 };
+    // crop of recent frames by sensor timestamp: every preview frame is sent with the crop it really has, so the UI
+    // can lay it out right even when a new zoom reaches the picture seconds later (long exposures)
+    private final java.util.LinkedHashMap<Long, float[]> cropByTs = new java.util.LinkedHashMap<Long, float[]>() {
+        @Override protected boolean removeEldestEntry(java.util.Map.Entry<Long, float[]> e) { return size() > 32; }
+    };
+    private float[] cropAt(long ts) { synchronized (cropByTs) { float[] c = cropByTs.get(ts); return c != null ? c : liveCrop; } }
+
     private final CameraCaptureSession.CaptureCallback resultCb = new CameraCaptureSession.CaptureCallback() {
         @Override public void onCaptureCompleted(CameraCaptureSession cs, CaptureRequest r, TotalCaptureResult res) {
+            Rect got = res.get(CaptureResult.SCALER_CROP_REGION), req = r.get(CaptureRequest.SCALER_CROP_REGION);
+            if (got != null) {
+                Rect a = ch.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+                liveCrop = new float[] { (got.left - a.left) / (float) a.width(), (got.top - a.top) / (float) a.height(), got.width() / (float) a.width(), got.height() / (float) a.height() };
+                Long ts = res.get(CaptureResult.SENSOR_TIMESTAMP);
+                if (ts != null) synchronized (cropByTs) { cropByTs.put(ts, liveCrop); }
+                // first off-centre request tells whether the HAL really crops off-centre
+                if (freeCrop == null && req != null) {
+                    float tol = a.width() * 0.01f;
+                    float offReq = Math.max(Math.abs(req.exactCenterX() - a.exactCenterX()), Math.abs(req.exactCenterY() - a.exactCenterY()));
+                    if (offReq > a.width() * 0.03f) {
+                        boolean followed = Math.abs(got.exactCenterX() - req.exactCenterX()) < tol && Math.abs(got.exactCenterY() - req.exactCenterY()) < tol;
+                        freeCrop = followed;
+                        prefs.edit().putString("freeCrop", String.valueOf(followed)).apply();
+                        Log.i(TAG, "off-centre crop " + (followed ? "supported" : "NOT supported") + ": req " + req + " got " + got);
+                        if (!followed) h.post(Cam.this::applyNow);
+                    }
+                }
+            }
             Long e = res.get(CaptureResult.SENSOR_EXPOSURE_TIME); if (e != null) liveExp = e;
             Long fd = res.get(CaptureResult.SENSOR_FRAME_DURATION); if (fd != null) liveFrameDur = fd;
             Integer i = res.get(CaptureResult.SENSOR_SENSITIVITY); if (i != null) liveIso = i;
@@ -329,13 +383,16 @@ public final class Cam {
             final int w = img.getWidth(), hh = img.getHeight();
             if (nv21 == null || nv21.length != w * hh * 3 / 2) nv21 = new byte[w * hh * 3 / 2];
             toNv21(img, nv21, w, hh);
+            final long ts = img.getTimestamp();
             img.close();
             final byte[] data = nv21; final int q = s.quality;
             jpegExec.execute(() -> {
                 try {
                     ByteArrayOutputStream bo = new ByteArrayOutputStream(w * hh / 4);
                     new YuvImage(data, ImageFormat.NV21, w, hh, null).compressToJpeg(new Rect(0, 0, w, hh), q, bo);
-                    synchronized (frameLock) { frame = bo.toByteArray(); frameSeq++; frameLock.notifyAll(); }
+                    float[] c = cropAt(ts);
+                    String cs = String.format(java.util.Locale.ROOT, "%.4f,%.4f,%.4f,%.4f", c[0], c[1], c[2], c[3]);
+                    synchronized (frameLock) { frame = bo.toByteArray(); frameCrop = cs; frameSeq++; frameLock.notifyAll(); }
                     fpsN++; long now = System.nanoTime(); lastFrameNs = now;
                     if (now - fpsT0 > 1_000_000_000L) { fps = fpsN * 1e9f / (now - fpsT0); fpsN = 0; fpsT0 = now; }
                 } finally { encoding.set(false); }
@@ -364,7 +421,7 @@ public final class Cam {
             }
     }
 
-    /** Waits for a frame newer than {@code after}; returns {seq, jpeg} or null on timeout. */
+    /** Waits for a frame newer than {@code after}; returns {seq, jpeg, crop "x,y,w,h"} or null on timeout. */
     Object[] nextFrame(long after, long timeoutMs) throws InterruptedException {
         long end = System.currentTimeMillis() + timeoutMs;
         synchronized (frameLock) {
@@ -373,7 +430,7 @@ public final class Cam {
                 if (left <= 0) return null;
                 frameLock.wait(left);
             }
-            return new Object[]{frameSeq, frame};
+            return new Object[]{frameSeq, frame, frameCrop};
         }
     }
 
@@ -512,7 +569,8 @@ public final class Cam {
         JSONObject live = new JSONObject();
         boolean fresh = System.nanoTime() - lastFrameNs < 2_000_000_000L;
         live.put("fps", fresh ? Math.round(fps * 10) / 10.0 : 0).put("exp", liveExp).put("iso", liveIso).put("focus", liveFocus)
-            .put("frameDuration", liveFrameDur).put("afState", afState).put("clients", streamClients.get());
+            .put("frameDuration", liveFrameDur)
+            .put("crop", new JSONArray(Arrays.asList(liveCrop[0], liveCrop[1], liveCrop[2], liveCrop[3]))).put("afState", afState).put("clients", streamClients.get());
         o.put("live", live);
         o.put("recording", recording).put("recSince", recSince);
         o.put("error", error == null ? JSONObject.NULL : error);
@@ -525,7 +583,8 @@ public final class Cam {
             Range<Integer> ev = ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
             c.put("iso", new JSONArray(Arrays.asList(iso.getLower(), iso.getUpper())));
             c.put("exp", new JSONArray(Arrays.asList(exp.getLower(), exp.getUpper())));
-            c.put("zoom", new JSONArray(Arrays.asList(z.getLower(), z.getUpper())));
+            c.put("zoom", new JSONArray(Arrays.asList(z.getLower(), Math.min(10f, z.getUpper()))));
+            c.put("freeCrop", freeCrop == null ? JSONObject.NULL : freeCrop);
             c.put("ev", new JSONArray(Arrays.asList(ev.getLower(), ev.getUpper())));
             c.put("evStep", ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP).floatValue());
             c.put("awb", new JSONArray(Arrays.asList("auto", "incandescent", "fluorescent", "warm-fluorescent", "daylight", "cloudy-daylight", "twilight", "shade")));

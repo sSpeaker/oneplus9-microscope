@@ -4,6 +4,6 @@ n="$(qs name)"
 json
 case "$n" in
   *[!0-9A-Za-z_.-]*|""|.*) echo '{"ok":false,"error":"bad name"}';;
-  *.jpg|*.mp4) rm -f "$PHOTOS/$n" && echo '{"ok":true}';;
+  *.jpg|*.mp4) rm -f "$PHOTOS/$n" "$PHOTOS/.thumbs/$n.jpg" && echo '{"ok":true}';;
   *) echo '{"ok":false,"error":"bad name"}';;
 esac

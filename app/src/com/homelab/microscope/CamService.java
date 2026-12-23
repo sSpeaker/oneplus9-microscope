@@ -41,7 +41,7 @@ public final class CamService extends Service {
             boolean boot = intent != null && intent.getBooleanExtra("boot", false);
             cam = new Cam(this);
             cam.start(boot);
-            http = new Http(cam, 8080);
+            http = new Http(cam, new GPhotos(this), 8080);
             http.start();
             running = true;
         }

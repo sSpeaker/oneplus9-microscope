@@ -1,0 +1,19 @@
+#!/system/bin/sh
+# Power guard state for the UI (the guard itself runs in service.sh).
+#   GET            {"state":"idle|countdown|cancelled|shutdown","left":s,"grace":60}
+#   POST ?action=cancel   stop a running countdown (until power comes back)
+#   POST ?action=now      shut down now (only while on battery)
+. ./common.sh
+F=$DATA/power
+st=$(cat $F 2>/dev/null)
+case "$REQUEST_METHOD:$(qs action)" in
+  POST:cancel) case "$st" in countdown*) echo cancelled > $F; st=cancelled;; esac ;;
+  POST:now) case "$st" in countdown*|cancelled) st="countdown $(date +%s)"; echo "$st" > $F;; esac ;;
+esac
+json
+case "$st" in
+  countdown*) left=$(( ${st#countdown } - $(date +%s) )); [ $left -lt 0 ] && left=0
+              printf '{"state":"countdown","left":%s,"grace":60}\n' "$left" ;;
+  cancelled|shutdown) printf '{"state":"%s","left":0,"grace":60}\n' "$st" ;;
+  *) printf '{"state":"idle","left":0,"grace":60}\n' ;;
+esac
